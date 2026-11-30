@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.3
 import PackageDescription
 
 // CodexAppServerKit — the mechanical Codex app-server transport layer.
