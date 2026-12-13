@@ -1,5 +1,22 @@
 // swift-tools-version: 6.3
+import Foundation
 import PackageDescription
+
+/// A first-party dependency. Beside a checkout of the dependency (both packages
+/// checked out as git submodules of one repository, in one directory) this is
+/// that checkout, so a build that also names it by path sees one location for
+/// the package. Anywhere else (a clone of this repository alone, or this
+/// package resolved by URL) it is the published release. Set
+/// `KIT_DEPENDENCIES=url` to get the release in either case.
+func firstParty(_ directory: String, _ release: Package.Dependency) -> Package.Dependency {
+    let here = Context.packageDirectory
+    let files = FileManager.default
+    guard ProcessInfo.processInfo.environment["KIT_DEPENDENCIES"] != "url",
+          files.fileExists(atPath: "\(here)/../../.gitmodules"),
+          files.fileExists(atPath: "\(here)/../\(directory)/Package.swift")
+    else { return release }
+    return .package(path: "../\(directory)")
+}
 
 // CodexAppServerKit — the mechanical Codex app-server transport layer.
 //
@@ -97,14 +114,23 @@ let package = Package(
         // Provider-neutral agent vocabulary: CodexAppServerRequestID.
         // Prerelease lower bound named explicitly (SwiftPM only resolves
         // prerelease tags when the requirement names one — ProcessKit rule).
-        .package(url: "https://github.com/ajmcclary/AgentRuntimeKit.git", .upToNextMinor(from: "0.1.0-beta.3")),
+        firstParty(
+            "AgentRuntimeKit",
+            .package(url: "https://github.com/ajmcclary/AgentRuntimeKit.git", .upToNextMinor(from: "0.1.0-beta.3"))
+        ),
         // Process primitives + the NDJSON framing layer. 0.1.0-beta.4 is the
         // first tag carrying the separately-linkable ProcessStreamFraming
         // product this package's decoder requires.
-        .package(url: "https://github.com/ajmcclary/ProcessKit.git", .upToNextMinor(from: "0.1.0-beta.6")),
+        firstParty(
+            "ProcessKit",
+            .package(url: "https://github.com/ajmcclary/ProcessKit.git", .upToNextMinor(from: "0.1.0-beta.6"))
+        ),
         // Test target only — CodexClientError in the moved request-store
         // characterization suite. Not a library dependency.
-        .package(url: "https://github.com/ajmcclary/CodexRuntimeKit.git", .upToNextMinor(from: "0.1.0-beta.5"))
+        firstParty(
+            "CodexRuntimeKit",
+            .package(url: "https://github.com/ajmcclary/CodexRuntimeKit.git", .upToNextMinor(from: "0.1.0-beta.5"))
+        )
     ],
     targets: [
         .target(
