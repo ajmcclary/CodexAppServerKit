@@ -117,11 +117,11 @@ public final class CodexRPCRequestStore: @unchecked Sendable {
 	///
 	/// `onTimeout` only reports the deadline; it does not end the request. Have it
 	/// call ``fireTimeout(id:after:poison:makeError:)``. It runs on a detached task
-	/// and may still run after the request has ended, which `fireTimeout` ignores,
-	/// so do not tear anything down from `onTimeout` directly.
+	/// and can run just as the request ends, which `fireTimeout` ignores, so do not
+	/// tear anything down from `onTimeout` directly.
 	///
 	/// - Parameters:
-	///   - id: The request the deadline applies to. Schedule one timeout per request.
+	///   - id: The request the deadline applies to.
 	///   - timeout: Seconds from now. Zero, negative, NaN and infinite values mean
 	///     no deadline.
 	///   - onTimeout: Receives `id` and `timeout` unchanged.
