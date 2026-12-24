@@ -227,8 +227,6 @@ final class CodexRPCRequestStoreTests: XCTestCase {
 		XCTAssertEqual(store.timeoutTaskCount, 2)
 		// Give the detached timers time to convert their interval and start sleeping.
 		try await Task.sleep(for: .milliseconds(100))
-		// Asserted before failAll: a cancelled timer still invokes onTimeout (the
-		// store's fireTimeout then finds nothing pending), so later calls are expected.
 		XCTAssertEqual(fired.values, [], "no clamped or non-finite timeout elapsed")
 		store.failAll(error: CodexClientError.processNotRunning)
 		XCTAssertEqual(store.timeoutTaskCount, 0)
@@ -240,6 +238,65 @@ final class CodexRPCRequestStoreTests: XCTestCase {
 		store.scheduleTimeout(for: "1", after: 60, onTimeout: { _, _ in })
 		XCTAssertEqual(store.timeoutTaskCount, 1)
 		store.failAll(error: CodexClientError.processNotRunning)
+		XCTAssertEqual(store.timeoutTaskCount, 0)
+	}
+
+	/// A replaced timer must not end the request it no longer governs. The
+	/// replaced callback owns a sentinel that is released only when its timer
+	/// task has finished, so waiting for that release orders the assertions
+	/// after anything the task could do, without sleeping.
+	func testReplacedTimeoutDoesNotEndThePendingRequest() async {
+		final class ReleaseSignal: Sendable {
+			private let released: AsyncStream<Void>.Continuation
+			init(_ released: AsyncStream<Void>.Continuation) { self.released = released }
+			deinit { released.finish() }
+		}
+		final class Record: @unchecked Sendable {
+			private let lock = NSLock(); private var entries: [String] = []
+			func add(_ entry: String) { lock.lock(); entries.append(entry); lock.unlock() }
+			var values: [String] { lock.lock(); defer { lock.unlock() }; return entries }
+		}
+		let store = CodexRPCRequestStore()
+		let record = Record()
+		let (registrations, registered) = AsyncStream<Void>.makeStream()
+		let request = Task {
+			do {
+				_ = try await withCheckedThrowingContinuation { (continuation: CodexRPCRequestStore.PendingContinuation) in
+					store.register(id: "1", metadata: .init(method: "a", transportGeneration: 1), continuation: continuation)
+					registered.yield()
+				}
+				record.add("succeeded")
+			} catch {
+				record.add("failed: \(error.localizedDescription)")
+			}
+		}
+		for await _ in registrations { break }
+
+		func schedule(after timeout: TimeInterval, owning signal: ReleaseSignal?) {
+			store.scheduleTimeout(for: "1", after: timeout) { id, elapsed in
+				withExtendedLifetime(signal) {
+					record.add("timer \(elapsed) fired")
+					store.fireTimeout(
+						id: id,
+						after: elapsed,
+						poison: { _ in },
+						makeError: { CodexClientError.requestFailed("Request timed out after \($0)s") }
+					)
+				}
+			}
+		}
+		let (replacedTimerFinished, released) = AsyncStream<Void>.makeStream()
+		schedule(after: 60, owning: ReleaseSignal(released))
+		schedule(after: 120, owning: nil)
+		for await _ in replacedTimerFinished {}
+
+		XCTAssertEqual(record.values, [], "The replaced timer neither fires nor ends the request")
+		XCTAssertEqual(store.pendingCount, 1)
+		XCTAssertEqual(store.timeoutTaskCount, 1, "The replacement deadline is still in force")
+
+		XCTAssertTrue(store.resolveSuccess(id: "1", result: [:]))
+		await request.value
+		XCTAssertEqual(record.values, ["succeeded"], "The request completes once, with its reply")
 		XCTAssertEqual(store.timeoutTaskCount, 0)
 	}
 
