@@ -210,6 +210,31 @@ final class CodexAppServerKitPublicAPIContractTests: XCTestCase {
 		XCTAssertNil(transport.pid)
 	}
 
+	/// An actor that owns the transport can hand its snapshot to the
+	/// nonisolated reap site. This is a compile-time pin: without a `Sendable`
+	/// snapshot, `shutDown()` is rejected in Swift 6 mode. No process is ever
+	/// spawned, so the reap has nothing to signal.
+	func testActorOwnerCanFinishTerminationWithItsSnapshot() async {
+		actor Owner {
+			private let transport = CodexAppServerProcessTransport(
+				writeFrameHandler: { _, _ in },
+				livenessProbe: { _ in false },
+				readPreflight: { _, _ in }
+			)
+
+			func shutDown() async -> Bool {
+				guard let snapshot = transport.invalidate() else { return false }
+				await CodexAppServerProcessTransport.finishTermination(snapshot, terminationPolicy: .default)
+				return true
+			}
+		}
+		let owner = Owner()
+		let first = await owner.shutDown()
+		let second = await owner.shutDown()
+		XCTAssertTrue(first)
+		XCTAssertFalse(second, "Only one caller gets a snapshot to finish")
+	}
+
 	func testWriteFailureIsPubliclyMatchable() {
 		let error: Error = CodexAppServerProcessTransport.WriteFailure.transportUnavailable
 		guard case CodexAppServerProcessTransport.WriteFailure.transportUnavailable = error else {

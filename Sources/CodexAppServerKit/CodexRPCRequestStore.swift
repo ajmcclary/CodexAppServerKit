@@ -133,6 +133,9 @@ public final class CodexRPCRequestStore: @unchecked Sendable {
 		guard let nanoseconds = Self.sleepNanoseconds(forTimeout: timeout) else { return }
 		let task = Task.detached {
 			try? await Task.sleep(nanoseconds: nanoseconds)
+			// Cancelled means resolved or replaced. A replaced timer's request
+			// can still be pending, so reporting here would end it early.
+			guard !Task.isCancelled else { return }
 			await onTimeout(id, timeout)
 		}
 		let previous = withLock { () -> Task<Void, Never>? in

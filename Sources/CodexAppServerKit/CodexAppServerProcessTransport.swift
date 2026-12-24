@@ -55,7 +55,7 @@ public final class CodexAppServerProcessTransport {
 
 	/// The invalidated transport's process, to be handed to
 	/// `finishTermination` exactly once. Constructed only by `invalidate()`.
-	public struct TerminationSnapshot {
+	public struct TerminationSnapshot: Sendable {
 		/// The child to reap, or nil when none was running.
 		public let process: SpawnedProcess?
 
