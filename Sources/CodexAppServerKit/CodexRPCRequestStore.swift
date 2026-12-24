@@ -6,6 +6,21 @@ import Foundation
 /// timeout tasks, with exactly-once resolution enforced by removal-before-
 /// resume.
 ///
+/// **Request lifecycle.** The caller allocates an ID, registers a continuation
+/// under it, and only then writes the frame, so a fast reply always finds its
+/// request. From `register` on, the store owns the continuation, and the first
+/// of these calls to reach it resumes it:
+///
+/// - ``resolveSuccess(id:result:)`` or ``resolveFailure(id:error:)``, for a
+///   reply or a failed write
+/// - ``cancelIfPresent(id:)``, when the caller gives up
+/// - ``fireTimeout(id:after:poison:makeError:)``, when the deadline passes
+/// - ``failAll(error:)``, when the transport is gone
+///
+/// Whichever comes later finds nothing pending and has no effect, so a late
+/// reply is dropped. The store never touches the transport: it sends nothing on
+/// cancellation, and invalidating a transport does not fail its requests.
+///
 /// **Concurrency.** Every method is synchronous and callable from any
 /// isolation domain: all mutable state is serialized by `lock`, so the type is
 /// `Sendable`. RepoPrompt's `CodexAppServerClient` still owns an instance and
@@ -28,12 +43,21 @@ import Foundation
 /// ordering also preserves the removal-before-resume rule that makes
 /// resolution exactly-once.
 public final class CodexRPCRequestStore: @unchecked Sendable {
+	/// Creates an empty store whose first request ID is `"1"`.
 	public init() {}
 
+	/// The continuation a request suspends on. It returns the JSON-RPC `result`
+	/// object or throws the error passed to whichever call ended the request.
 	public typealias PendingContinuation = CheckedContinuation<[String: Any], Error>
 
+	/// What the store remembers about a pending request, handed back to the
+	/// `poison` closure of ``fireTimeout(id:after:poison:makeError:)``.
 	public struct Metadata: Equatable {
+		/// The JSON-RPC method, for diagnostics. The store does not interpret it.
 		public let method: String
+		/// ``CodexAppServerProcessTransport/generation`` when the request was sent.
+		/// Pass it to ``CodexAppServerProcessTransport/invalidate(expectedGeneration:)``
+		/// so a timeout cannot tear down a newer process.
 		public let transportGeneration: UInt64
 
 		public init(method: String, transportGeneration: UInt64) {
@@ -51,6 +75,10 @@ public final class CodexRPCRequestStore: @unchecked Sendable {
 	private var timeoutTasksByID: [String: Task<Void, Never>] = [:]
 	private var nextRequestID = 1
 
+	/// Allocates the next request ID, a decimal string unique within this store.
+	///
+	/// Send it as the frame's `id`. Replies are matched on the string form that
+	/// ``CodexJSONRPCCodec/classify(_:)`` reports.
 	public func makeRequestID() -> String {
 		withLock {
 			let value = nextRequestID
@@ -59,6 +87,25 @@ public final class CodexRPCRequestStore: @unchecked Sendable {
 		}
 	}
 
+	/// Takes ownership of `continuation` until the request ends.
+	///
+	/// Call it before writing the frame, and do not resume the continuation
+	/// yourself. If the write then fails, the request is still pending: end it
+	/// with ``resolveFailure(id:error:)``.
+	///
+	/// Two cases leave the caller waiting unless you handle them:
+	///
+	/// - The task was cancelled before registration, so its cancellation handler
+	///   found nothing to cancel. Check `Task.isCancelled` after registering and
+	///   call ``cancelIfPresent(id:)``.
+	/// - The transport went away before registration. ``failAll(error:)`` ends only
+	///   the requests pending when it runs; it does not close the store.
+	///
+	/// - Parameters:
+	///   - id: An ID from ``makeRequestID()`` that is not already pending.
+	///     Registering over a pending ID abandons the earlier continuation.
+	///   - metadata: Handed back if the request times out.
+	///   - continuation: Resumed once, by whichever call ends the request.
 	public func register(id: String, metadata: Metadata, continuation: PendingContinuation) {
 		withLock {
 			pendingContinuationsByID[id] = continuation
@@ -66,6 +113,18 @@ public final class CodexRPCRequestStore: @unchecked Sendable {
 		}
 	}
 
+	/// Starts a deadline for a request. The timer is dropped when the request ends.
+	///
+	/// `onTimeout` only reports the deadline; it does not end the request. Have it
+	/// call ``fireTimeout(id:after:poison:makeError:)``. It runs on a detached task
+	/// and can run just as the request ends, which `fireTimeout` ignores, so do not
+	/// tear anything down from `onTimeout` directly.
+	///
+	/// - Parameters:
+	///   - id: The request the deadline applies to.
+	///   - timeout: Seconds from now. Zero, negative, NaN and infinite values mean
+	///     no deadline.
+	///   - onTimeout: Receives `id` and `timeout` unchanged.
 	public func scheduleTimeout(
 		for id: String,
 		after timeout: TimeInterval,
@@ -102,6 +161,11 @@ public final class CodexRPCRequestStore: @unchecked Sendable {
 
 	/// Resolves a pending request with a success result. Returns false when
 	/// nothing is pending under the id (late/duplicate responses drop here).
+	///
+	/// - Parameters:
+	///   - id: The ID from the reply.
+	///   - result: Do not mutate objects reachable from it afterwards; the
+	///     awaiting task reads them from its own isolation domain.
 	@discardableResult
 	public func resolveSuccess(id: String, result: [String: Any]) -> Bool {
 		guard let continuation = take(id: id) else { return false }
@@ -142,6 +206,9 @@ public final class CodexRPCRequestStore: @unchecked Sendable {
 		return true
 	}
 
+	/// Ends a pending request by throwing `error` to its caller unchanged. Use it
+	/// for a JSON-RPC error reply, a failed write, or a reply the codec reports as
+	/// unroutable. Returns false when nothing is pending under the id.
 	@discardableResult
 	public func resolveFailure(id: String, error: Error) -> Bool {
 		guard let continuation = take(id: id) else { return false }
@@ -182,7 +249,11 @@ public final class CodexRPCRequestStore: @unchecked Sendable {
 		taken.continuation.resume(throwing: makeError(timeout))
 	}
 
-	/// Cancels a pending request (task-cancellation path).
+	/// Cancels a pending request (task-cancellation path): its caller throws
+	/// `CancellationError`. No-op when nothing is pending under the id.
+	///
+	/// This is local only. The server is not told and may finish the work, so
+	/// expect a reply; ``resolveSuccess(id:result:)`` returns false for it.
 	public func cancelIfPresent(id: String) {
 		guard let continuation = take(id: id) else { return }
 		continuation.resume(throwing: CancellationError())
@@ -190,6 +261,12 @@ public final class CodexRPCRequestStore: @unchecked Sendable {
 
 	/// Fails every pending request with `error` and cancels all timeout tasks
 	/// (transport-invalidation path).
+	///
+	/// Call it after a successful
+	/// ``CodexAppServerProcessTransport/invalidate(expectedGeneration:)``, which
+	/// does not do this for you. It covers every generation in the store and
+	/// does not reset request IDs. Requests registered afterwards are accepted,
+	/// so stop sending first.
 	public func failAll(error: Error) {
 		let taken = withLock { () -> (tasks: [Task<Void, Never>], continuations: [PendingContinuation]) in
 			let tasks = Array(timeoutTasksByID.values)
@@ -215,8 +292,12 @@ public final class CodexRPCRequestStore: @unchecked Sendable {
 		return taken.continuation
 	}
 
+	/// Requests registered and not yet ended. A snapshot, for diagnostics and tests.
 	public var pendingCount: Int { withLock { pendingContinuationsByID.count } }
+	/// Timeouts scheduled and not yet dropped. A snapshot, for diagnostics and tests.
 	public var timeoutTaskCount: Int { withLock { timeoutTasksByID.count } }
+	/// The number the next ``makeRequestID()`` would use, without allocating it. For
+	/// diagnostics and tests; another caller may take it first.
 	public var peekNextRequestID: Int { withLock { nextRequestID } }
 
 	private func withLock<Result>(_ body: () -> Result) -> Result {
