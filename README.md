@@ -126,6 +126,107 @@ func runAppServer(codexPath: String, environment: [String: String]) async throws
 A real client registers each request in a `CodexRPCRequestStore` before writing it and resolves
 it from the `response` / `errorResponse` cases; `AgentCodexClient` is a complete example.
 
+### Cancelling requests and shutting down
+
+Each request ends once, whichever comes first: a reply, a cancellation, a timeout or shutdown.
+Cancelling is local, so the server may still reply; the store drops that reply. The store and the
+transport do not know about each other, so your teardown does three things in order: `invalidate()`
+the transport, `failAll(error:)` the requests, then `finishTermination` to reap the child.
+
+This runs the sequence without a child process. `debugInstallProcess` exists only when this package
+is built in the debug configuration.
+
+```swift
+import CodexAppServerKit
+import Foundation
+
+struct TransportClosed: Error {}
+
+/// Sends one request and reports how it ended.
+func outcome(of id: String, in requests: CodexRPCRequestStore, generation: UInt64,
+             onRegistered: @Sendable () -> Void) async -> String {
+    do {
+        _ = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CodexRPCRequestStore.PendingContinuation) in
+                requests.register(id: id, metadata: .init(method: "example/run", transportGeneration: generation),
+                                  continuation: continuation)
+                // A cancellation that came before `register` found nothing to cancel.
+                if Task.isCancelled { requests.cancelIfPresent(id: id) }
+                onRegistered()
+            }
+        } onCancel: {
+            requests.cancelIfPresent(id: id)
+        }
+        return "succeeded"
+    } catch is CancellationError {
+        return "cancelled"
+    } catch is TransportClosed {
+        return "transport closed"
+    } catch {
+        return "failed: \(error)"
+    }
+}
+
+func cancelThenShutDown() async throws -> [String] {
+    // A stand-in for `spawn`: pipes with no child behind them.
+    let (input, output, errors) = (Pipe(), Pipe(), Pipe())
+    let transport = CodexAppServerProcessTransport(
+        writeFrameHandler: { _, _ in }, livenessProbe: { _ in true }, readPreflight: { _, _ in })
+    transport.debugInstallProcess(SpawnedProcess(
+        pid: -1, stdin: input.fileHandleForWriting,
+        stdinDescriptor: input.fileHandleForWriting.fileDescriptor,
+        stdout: output.fileHandleForReading, stderr: errors.fileHandleForReading))
+
+    let requests = CodexRPCRequestStore()
+    let generation = transport.generation
+    let (first, second) = (requests.makeRequestID(), requests.makeRequestID())
+    var log: [String] = []
+
+    // Register both requests, then write them.
+    let (registrations, registered) = AsyncStream.makeStream(of: Void.self)
+    let firstCall = Task { await outcome(of: first, in: requests, generation: generation) { registered.yield() } }
+    let secondCall = Task { await outcome(of: second, in: requests, generation: generation) { registered.yield() } }
+    var waiting = registrations.makeAsyncIterator()
+    for _ in 1...2 { await waiting.next() }
+    for id in [first, second] {
+        do {
+            try transport.writeFrame(CodexJSONRPCCodec.frame(["jsonrpc": "2.0", "id": id, "method": "example/run"]))
+        } catch {
+            requests.resolveFailure(id: id, error: error)
+        }
+    }
+
+    // Cancel the first. Its reply arrives anyway and is dropped.
+    firstCall.cancel()
+    log.append("request \(first): \(await firstCall.value)")
+    if case .response(let id, let result)? = CodexJSONRPCCodec.classify(["id": first, "result": ["ok": true]]) {
+        log.append("late reply to \(id) accepted: \(requests.resolveSuccess(id: id, result: result))")
+    }
+
+    // Shut down: invalidate, fail what is pending, then reap.
+    if let snapshot = transport.invalidate(expectedGeneration: generation) {
+        requests.failAll(error: TransportClosed())
+        // With a spawned child, reap it here. Never do this with a test double:
+        // await CodexAppServerProcessTransport.finishTermination(snapshot, terminationPolicy: .default)
+        _ = snapshot
+    }
+    log.append("request \(second): \(await secondCall.value)")
+    log.append("pending: \(requests.pendingCount), has process: \(transport.hasProcess)")
+    return log
+}
+```
+
+`for line in try await cancelThenShutDown() { print(line) }` prints:
+
+```text
+request 1: cancelled
+late reply to 1 accepted: false
+request 2: transport closed
+pending: 0, has process: false
+```
+
+`CodexRequestTeardownTests` runs this same code.
+
 ## Requirements
 
 - Swift tools 6.0, Swift 6 language mode with strict concurrency; built with Xcode 27.

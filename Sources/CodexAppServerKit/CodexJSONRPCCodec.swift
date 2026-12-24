@@ -9,10 +9,21 @@ public enum CodexJSONRPCCodec {
 	/// routing cascade: result → error-with-message → server request →
 	/// unroutable; id-less objects with a method are notifications.
 	public enum InboundMessage {
+		/// A reply whose `result` is an object. Resolve the pending request under `id`.
 		case response(id: String, result: [String: Any])
+		/// A reply whose `error` has a message. Fail the pending request under `id`.
+		/// `code` is nil when absent or not an integer.
 		case errorResponse(id: String, code: Int?, message: String)
+		/// A request from the server, which expects a reply carrying the same `id`.
+		/// That ID is the server's, so do not look it up among your pending requests.
+		/// Missing or non-object `params` become empty.
 		case serverRequest(id: CodexAppServerRequestID, method: String, params: [String: Any])
+		/// A message that expects no reply. Missing or non-object `params` become
+		/// empty.
 		case notification(method: String, params: [String: Any])
+		/// An object with an `id` that fits no case above, such as a reply whose
+		/// `result` is not an object. If `id` is pending, fail that request;
+		/// otherwise it waits for its timeout.
 		case unroutableResponse(id: String)
 	}
 
